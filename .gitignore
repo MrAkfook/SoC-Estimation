@@ -1,0 +1,17 @@
+# Raw CALCE data — too large for git; re-download via https://calce.umd.edu/battery-data
+# (README "Data" section and PROJECT_NOTES.md section 1 document exactly which files)
+INR18650-20R/
+data/
+
+# Regenerable benchmark outputs (recreate by running the scripts in src/)
+results/runs/
+
+# MATLAB cruft
+*.asv
+*.autosave
+slprj/
+*.slxc
+
+# Scratch
+_inspect/
+dbg.m

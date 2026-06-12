@@ -1,0 +1,824 @@
+\documentclass[conference]{IEEEtran}
+
+% ------------------------------------------------------------------
+% CENG386 Project Report -- IEEE conference (IEEEtran) format.
+% LaTeX version of report/REPORT_DRAFT.md.
+% Figures are loaded from ../results/figures/ (compile from report/).
+% ------------------------------------------------------------------
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}   % load last
+
+\graphicspath{{../results/figures/}}
+\sisetup{detect-all}
+% Robust ohm symbol: the core math \Omega renders in any font, unlike
+% siunitx's default \textohm glyph (which can fail to render depending on
+% the text-font encoding). Use \si{\Ohm} / \milli\Ohm below.
+\DeclareSIUnit{\Ohm}{\ensuremath{\Omega}}
+\newcommand{\soc}{\mathrm{SoC}}
+
+\begin{document}
+
+\title{State-of-Charge Estimation for a Li-ion Cell\\
+via a GA-Tuned Fuzzy Sliding-Mode Observer}
+
+\author{\IEEEauthorblockN{Y{\i}lmaz G\"ok\c{c}e}
+\IEEEauthorblockA{Department of Computer Engineering, \.{I}zmir High Institute of Technology\\
+Student ID:~300201002 \quad (CENG386 Project)\\
+\textit{yilmazgokce@std.iyte.edu.tr}}}
+
+\maketitle
+
+\begin{abstract}
+Accurate state-of-charge (SoC) estimation is the central task of a battery management
+system (BMS): SoC is not directly measurable and must be inferred from terminal voltage
+and current. This work builds a complete SoC-estimation pipeline for a commercial 18650
+NMC cell (CALCE INR 18650-20R dataset). A second-order Thevenin equivalent-circuit model
+(ECM) is identified from a Dynamic Stress Test (DST) profile and validated on an
+independent FUDS profile (terminal-voltage RMSE \SI{10.2}{\milli\volt} /
+\SI{9.6}{\milli\volt}). A sliding-mode observer (SMO) built on this model recovers a
+deliberate 30\,\% initialisation error and tracks SoC to ${\sim}1\,\%$ RMSE. A Mamdani
+fuzzy gain-scheduler, subsequently tuned by a genetic algorithm (GA), halves the settling
+time and cuts correction effort by 66\,\% without added chattering. The estimator is then
+stress-tested against sensor noise, current bias, capacity mismatch, and temperature
+mismatch. It proves robust to all of these except temperature mismatch --- notably, its
+SoC estimate is invariant to a $\pm10\,\%$ capacity error that drives open-loop Coulomb
+counting 7--8\,\% off --- while remaining light enough for embedded use, with a single
+fuzzy lookup per sample and a bounded correction rate. The one material weakness,
+degradation when a \SI{25}{\celsius} model is run at \SI{0}{\celsius}, is traced to the
+equivalent-circuit model rather than the observer, identifying per-temperature model
+identification as the highest-value next step.
+\end{abstract}
+
+\begin{IEEEkeywords}
+State-of-charge estimation, lithium-ion battery, equivalent-circuit model, sliding-mode
+observer, fuzzy logic control, genetic algorithm.
+\end{IEEEkeywords}
+
+\section*{Abbreviations}
+\noindent\footnotesize
+\begin{tabular}{@{}l@{\quad}p{0.60\columnwidth}@{}}
+\toprule
+BJDST & Beijing Dynamic Stress Test (drive-cycle profile) \\
+BMS & Battery Management System \\
+CALCE & Center for Advanced Life Cycle Engineering (Univ.\ of Maryland) \\
+CC-CV & Constant Current -- Constant Voltage (charge protocol) \\
+DST & Dynamic Stress Test (profile used for fitting/tuning) \\
+ECM & Equivalent-Circuit Model \\
+FIS & Fuzzy Inference System \\
+FUDS & Federal Urban Driving Schedule (validation profile) \\
+GA & Genetic Algorithm \\
+MF & Membership Function \\
+NB/NS/ZE/PS/PB & Negative Big / Negative Small / Zero / Positive Small / Positive Big \\
+NMC & Nickel-Manganese-Cobalt (Li-ion cathode chemistry) \\
+OCV & Open-Circuit Voltage \\
+RC & Resistor--Capacitor (network) \\
+RMSE & Root-Mean-Square Error \\
+SMO & Sliding-Mode Observer \\
+SoC & State of Charge \\
+US06 & US06 Supplemental Federal Test Procedure (profile) \\
+ZOH & Zero-Order Hold (discretisation) \\
+\bottomrule
+\end{tabular}
+\normalsize
+\medskip
+
+\section{Introduction}
+
+Lithium-ion cells dominate portable and automotive energy storage, but their usable
+state --- the state of charge, the remaining fraction of extractable capacity --- cannot
+be measured directly. The battery management system (BMS) must infer it from the two quantities a pack
+instrument actually provides: terminal voltage and current. The difficulty is that neither is
+individually sufficient. Terminal voltage under load is polluted by ohmic drops and slow
+polarisation transients that take minutes to relax, so it cannot simply be inverted
+through the OCV--SoC curve. Current integration (Coulomb counting),
+\begin{equation}
+\soc(t) = \soc(0) - \frac{1}{3600\,Q}\int_0^t I(\tau)\,d\tau,
+\end{equation}
+is exact in principle but open-loop in practice: it requires the true capacity $Q$ (which
+drifts with ageing and temperature), an accurate current sensor (a constant bias
+integrates into unbounded drift), and the correct initial value (a wrong $\soc(0)$
+persists forever). Every practical estimator is therefore a fusion of the two information
+sources: Coulomb counting provides the fast dynamics, and the voltage channel ---
+anchored to the monotonic OCV--SoC relationship --- provides the absolute correction.
+
+Model-based observers implement this fusion explicitly. A cell model predicts the
+terminal voltage from the estimated state; the prediction error drives a correction. This
+work uses a \emph{sliding-mode observer} (SMO)~\cite{kim2006}, which applies a bounded
+switching action determined by the sign --- and, with fuzzy scheduling, the magnitude and
+trend --- of the voltage error. The SMO is attractive for an embedded BMS because it is
+computationally light and robust to bounded model uncertainty; the questions this project
+asks are how that robustness holds up on real data under realistic sensor and model
+perturbations, and how far a fuzzy, GA-tuned gain schedule can push its convergence speed
+and smoothness.
+
+The work proceeds in four stages:
+\begin{enumerate}
+  \item \textbf{Model identification (Section~\ref{sec:ecm}).} A second-order Thevenin ECM,
+        including its OCV--SoC table and capacity, is identified for the CALCE
+        INR 18650-20R cell from laboratory test data, with a strict train/validate split
+        (fit on DST, validate on FUDS).
+  \item \textbf{Sliding-mode observer (Section~\ref{sec:smo}).} A SMO injects a switching
+        correction on the SoC channel driven by the terminal-voltage error; its structure
+        is justified from the error dynamics of the model.
+  \item \textbf{Fuzzy gain scheduling and GA tuning (Section~\ref{sec:fuzzy}).} A Mamdani fuzzy
+        controller replaces the fixed switching gain to resolve the reaching-vs-sliding
+        gain compromise; a genetic algorithm tunes the controller geometry and scales
+        under the same train/validate discipline.
+  \item \textbf{Stress testing (Section~\ref{sec:stress}).}
+        The estimator is evaluated under sensor noise, current bias, wrong capacity, and
+        temperature mismatch, against an open-loop Coulomb counter fed the same corrupted
+        signals.
+\end{enumerate}
+
+All code is MATLAB (R2025b, Optimization + Fuzzy Logic Toolboxes); every script,
+parameter set, and figure referenced here is in the project repository, and every
+experiment is reproducible from fixed random seeds.
+
+\section{Dataset}
+\label{sec:data}
+
+The CALCE battery archive~\cite{calce} provides the INR 18650-20R (NMC,
+\SI{2.0}{\ampere\hour} nominal) test series, published with~\cite{zheng2016}. Three cell
+samples matter here: SP20-1 and SP20-3 ran characterisation tests, and SP20-2 ran dynamic
+drive-cycle profiles (DST, FUDS, US06, BJDST) at 0, 25, and \SI{45}{\celsius}. The files
+used in this work are listed in Table~\ref{tab:files}.
+
+\begin{table*}[!t]
+\centering
+\caption{CALCE INR 18650-20R files used in this work.}
+\label{tab:files}
+\small
+\begin{tabular}{lll}
+\toprule
+Test & Sample & Used for \\
+\midrule
+Initial capacity & SP20-1 & Capacity $Q=\SI{2.009}{\ampere\hour}$ \\
+Incremental OCV, \SI{25}{\celsius} & SP20-1 & OCV--SoC table \\
+DST, \SI{25}{\celsius}, 80\,\% start & SP20-2 & ECM fitting; GA fitness \\
+FUDS, \SI{25}{\celsius}, 80\,\% start & SP20-2 & All validation and benchmarks \\
+FUDS, 0\,/\,\SI{45}{\celsius}, 80\,\% start & SP20-2 & Temperature-mismatch stress tests \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{Incremental-OCV protocol} From full charge, the cell is discharged in
+${\sim}10\,\%$-SoC pulses (\SI{1}{\ampere} for ${\sim}\SI{719}{\second} \approx
+\SI{0.1997}{\ampere\hour}$) each followed by a ${\sim}\SI{2}{\hour}$ rest; from empty,
+the staircase is mirrored upward with charge pulses. The voltage at the end of each rest
+is a relaxed OCV point. The discharge and charge branches differ by
+${\sim}10$--\SI{15}{\milli\volt} (hysteresis); following the practice recommended for
+this dataset~\cite{zheng2016}, they are averaged on a common SoC grid,
+pchip-interpolated to 201 points, and monotonicity is enforced. SoC for the table is
+normalised to the test's own full discharge throughput (\SI{1.985}{\ampere\hour} from
+\SI{4.2}{\volt} to \SI{2.5}{\volt}), so the table spans $[0,1]$ exactly
+(Fig.~\ref{fig:ocv}).
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{ocv_soc_25C.png}
+\caption{Incremental-OCV result: discharge branch, charge branch, and the averaged
+OCV--SoC table used by the model and all observers.}
+\label{fig:ocv}
+\end{figure}
+
+\paragraph{Dynamic-profile structure} Each DST/FUDS file begins with preconditioning:
+CC-CV full charge, \SI{2}{\hour} rest, a \SI{1}{\ampere} discharge that removes 20\,\% of
+capacity (landing at the 80\,\% start SoC), and a final \SI{2}{\hour} rest. The dynamic
+portion is everything after that last long rest, so the cell starts fully relaxed ---
+consistent with zero initial RC states in the model. Coulomb-counting the extracted
+dynamic portion of the DST run lands at $\soc = 0.004$ at the \SI{2.4}{\volt} cutoff,
+confirming the start-SoC, capacity, and trimming are mutually consistent. Two conventions
+are normalised at load time: the logger records discharge current as negative, whereas
+all equations in this report take discharge as positive; and the logging interval is not
+uniform, so every discrete-time computation uses the recorded per-sample timestep
+$\Delta t(k)$ rather than a nominal rate.
+
+\paragraph{Reference SoC and its limitation} CALCE provides no independent SoC ground
+truth. Throughout this report the reference (``true'') SoC is therefore Coulomb counting
+from the known start, with the measured capacity and the clean (uncorrupted) current.
+Every accuracy figure that follows is consequently a convergence/consistency
+demonstration against this baseline rather than an absolute-accuracy certificate --- the
+relevant question it answers is whether a closed-loop estimator tracks a trusted
+open-loop integration despite a wrong initialisation, sensor corruption, or model
+mismatch. An estimator built on a materially wrong model would visibly diverge from this
+reference; as the later sections show, none does.
+
+\section{Second-Order Thevenin Model Identification}
+\label{sec:ecm}
+
+\subsection{Model}
+
+The ECM consists of an SoC-dependent voltage source $\mathrm{OCV}(\soc)$, a series ohmic
+resistance $R_0$, and two RC pairs ($R_1\|C_1$, $R_2\|C_2$) representing fast
+charge-transfer and slow diffusion polarisation --- the second-order
+(``dual-polarisation'') structure that comparative studies identify as the best
+accuracy/complexity trade-off for SoC estimation~\cite{he2011}. With discharge-positive
+current $I$ and per-sample timestep $\Delta t$, the exact ZOH discretisation is
+\begin{align}
+V_t(k)     &= \mathrm{OCV}\big(\soc(k)\big) - R_0 I(k) - V_1(k) - V_2(k), \\
+V_i(k{+}1) &= a_i V_i(k) + R_i\,(1-a_i)\, I(k), \\
+\soc(k{+}1) &= \soc(k) - \frac{\eta\, I(k)\, \Delta t(k)}{3600\, Q},
+\end{align}
+where $a_i = e^{-\Delta t(k)/\tau_i}$ and $\tau_i = R_i C_i$ for $i = 1,2$. The
+exponential form is exact for piecewise-constant current regardless of the (non-uniform)
+sampling, which matters because the DST timestep varies.
+
+\subsection{Identification setup}
+
+Parameters are identified by nonlinear least squares (\texttt{lsqnonlin},
+trust-region-reflective) on the DST profile, minimising the modelled-vs-measured
+terminal-voltage residual over the whole record. The SoC trajectory entering
+$\mathrm{OCV}(\cdot)$ is computed once by Coulomb counting --- it does not depend on the
+fitted parameters --- and held fixed.
+
+\begin{table*}[!t]
+\centering
+\caption{Optimisation vector $p = [R_0, R_1, \tau_1, R_2, \tau_2]$: initial guess and bounds.}
+\label{tab:bounds}
+\small
+\begin{tabular}{lccccc}
+\toprule
+ & $R_0$ (\si{\Ohm}) & $R_1$ (\si{\Ohm}) & $\tau_1$ (\si{\second}) & $R_2$ (\si{\Ohm}) & $\tau_2$ (\si{\second}) \\
+\midrule
+initial guess & 0.030 & 0.020 & 10 & 0.030 & 200 \\
+lower bound & $10^{-3}$ & $10^{-4}$ & 1 & $10^{-4}$ & 40 \\
+upper bound & 0.200 & 0.200 & 40 & 0.200 & 2000 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Three methodological choices proved decisive:
+\begin{enumerate}
+\item \textbf{Optimise over $[R_0, R_1, \tau_1, R_2, \tau_2]$, not capacitances.} Mixing
+      milliohm resistances with kilofarad capacitances in one parameter vector scales
+      badly and stalls the optimiser; $C_i = \tau_i/R_i$ is recovered afterward.
+\item \textbf{Keep the RC pairs distinct} by disjoint $\tau$ bounds
+      ($\tau_1 \in [1,40]\,$s fast, $\tau_2 \in [40,2000]\,$s slow); without separation
+      the pairs collapse onto a single time constant.
+\item \textbf{Exclude the deep-discharge knee ($\soc < 5\,\%$).} The first full-profile
+      fit returned RMSE \SI{26.3}{\milli\volt} with a \SI{633}{\milli\volt} spike. A
+      per-SoC-band diagnosis (Table~\ref{tab:bands}) located the damage precisely: a
+      constant-parameter ECM physically cannot represent the end-of-discharge cliff ---
+      the internal resistance rises sharply and the OCV curve turns near-vertical below
+      ${\sim}5\,\%$ SoC --- and forcing it to try distorted every parameter ($\tau_2$
+      pinned at its bound). Refitting over $\soc \ge 5\,\%$ both restored accuracy and
+      moved all parameters interior to their bounds. The downstream observer operates in
+      the same usable window; the whole-profile error is still reported separately.
+\end{enumerate}
+
+\begin{table}[!t]
+\centering
+\caption{Full-profile fit error by SoC band: the damage is confined to the knee.}
+\label{tab:bands}
+\footnotesize
+\begin{tabular}{lcc}
+\toprule
+SoC band & RMSE & max \\
+\midrule
+$> 0.10$    & \SI{8.7}{\milli\volt}   & \SI{30}{\milli\volt} \\
+$0.05$--$0.10$ & \SI{28.0}{\milli\volt} & \SI{54}{\milli\volt} \\
+$0.00$--$0.05$ & \SI{109.4}{\milli\volt} & \SI{633}{\milli\volt} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Results}
+
+\begin{table*}[!t]
+\centering
+\caption{Identified second-order Thevenin parameters (\SI{25}{\celsius}).}
+\label{tab:params}
+\small
+\begin{tabular}{lll}
+\toprule
+Parameter & Value & Plausible range (18650) \\
+\midrule
+$R_0$ & \SI{73.7}{\milli\Ohm} & 20--\SI{80}{\milli\Ohm} \\
+$R_1,\ \tau_1,\ C_1$ & \SI{15.3}{\milli\Ohm}, \SI{19.7}{\second}, \SI{1289}{\farad} & $\tau_1$: seconds--tens of s \\
+$R_2,\ \tau_2,\ C_2$ & \SI{17.3}{\milli\Ohm}, \SI{415}{\second}, \SI{23972}{\farad} & $\tau_2$: hundreds of s \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[!t]
+\centering
+\caption{Model fit and validation errors.}
+\label{tab:fit}
+\small
+\begin{tabular}{lcc}
+\toprule
+Terminal-voltage error ($\soc \ge 5\,\%$) & RMSE & max \\
+\midrule
+DST (training) & \SI{10.15}{\milli\volt} & \SI{62}{\milli\volt} \\
+FUDS (validation, parameters frozen) & \SI{9.64}{\milli\volt} & \SI{62}{\milli\volt} \\
+DST whole profile (knee included) & \SI{26.8}{\milli\volt} & \SI{643}{\milli\volt} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The validation error on FUDS --- a profile with entirely different current dynamics ---
+matches the training error, indicating the parameters generalise rather than overfit
+(Fig.~\ref{fig:fit}). The two time constants are well separated (\SI{19.7}{\second} vs
+\SI{415}{\second}) and no parameter sits at a bound.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.49\textwidth]{thevenin_fit_25C.png}\hfill
+\includegraphics[width=0.49\textwidth]{thevenin_fuds_25C.png}
+\caption{Left: DST training fit (current, measured vs modelled voltage, error). Right:
+FUDS validation with frozen parameters.}
+\label{fig:fit}
+\end{figure*}
+
+\section{Sliding-Mode SoC Observer}
+\label{sec:smo}
+
+\subsection{Structure and rationale}
+
+The observer replicates the ECM states
+$\hat x = [\widehat{\soc}, \hat V_1, \hat V_2]$ and output $\hat V_t$, and defines the
+sliding surface as the output error $s = V_t - \hat V_t$. Writing the state errors
+$e_{\soc} = \soc - \widehat{\soc}$ and $e_i = V_i - \hat V_i$, two structural facts shape
+the design:
+\begin{itemize}
+\item \textbf{The RC error dynamics are autonomously stable.} Both model and observer
+      drive their RC states with the same measured current, so the errors obey
+      $e_i(k{+}1) = a_i\, e_i(k)$ --- exponential decay with rates $1/\tau_1$, $1/\tau_2$,
+      no correction required.
+\item \textbf{The SoC error does not decay on its own.} SoC is a pure integrator; with
+      the same measured current on both sides, $e_{\soc}$ is constant in open loop. It is
+      the one state that accumulates initialisation and drift error, and therefore the
+      one channel that receives the sliding injection:
+\begin{equation}
+\widehat{\soc}(k{+}1) = \widehat{\soc}(k)
+   - \frac{\eta I \Delta t}{3600\,Q}
+   + L\,\mathrm{sat}\!\left(\frac{s}{\varepsilon}\right)\Delta t .
+\label{eq:smo}
+\end{equation}
+\end{itemize}
+Once the RC errors have decayed,
+$s \approx \mathrm{OCV}(\soc) - \mathrm{OCV}(\widehat{\soc})$; because
+$\mathrm{OCV}(\cdot)$ is strictly monotonic, $\mathrm{sign}(s) =
+\mathrm{sign}(e_{\soc})$, so the injection always pushes the estimate toward the true
+value, and the standard reaching condition $s\dot s < 0$~\cite{slotine} holds for any
+$L > 0$ large enough to dominate the Coulomb-counting drift rate. With a pure
+$\mathrm{sign}(\cdot)$ injection the finite sampling period is itself the source of
+chattering: the correction cannot update until the next sample, so once $s$ crosses zero
+the control keeps driving in the now-wrong direction for a full step $\Delta t$,
+overshoots the manifold, and reverses --- producing a sustained zig-zag across $s = 0$
+rather than a smooth slide along it. The boundary-layer saturation
+$\mathrm{sat}(\cdot/\varepsilon)$ replaces $\mathrm{sign}(\cdot)$ inside
+$|s| < \varepsilon$, making the correction proportional rather than bang-bang near the
+manifold and trading a small steady-state error band for chattering suppression. This is
+why $\varepsilon$ must be calibrated to the model's own error magnitude: too narrow and
+the discrete overshoot returns, too wide and genuine SoC errors go under-corrected.
+Baseline gains: $L = 5\times10^{-3}\,\si{\per\second}$, $\varepsilon = \SI{5}{\milli\volt}$
+(within the band, the voltage error is as likely model artefact as genuine SoC error and
+should not be chased at full gain).
+
+\subsection{Evaluation metrics}
+\label{sec:metrics}
+
+Used consistently for every estimator and scenario in this report:
+\begin{itemize}
+\item \textbf{Settling time} --- first entry of the SoC error into the $\pm 2\,\%$ band
+      (first-entry, not last-crossing: a late excursion at the knee must not masquerade
+      as slow convergence).
+\item \textbf{Post-convergence RMSE / max} --- over samples after settling with reference
+      $\soc \ge 5\,\%$ (the ECM-valid window).
+\item \textbf{Chattering index} --- RMS of the high-frequency component of the estimate,
+      computed as the residual of a 21-sample moving average, in \%\,SoC.
+\item \textbf{Final error} --- taken at the last sample with reference $\soc \ge 5\,\%$;
+      at the very end both estimate and reference clamp to ${\sim}0$, which would
+      otherwise hide drift.
+\end{itemize}
+
+\subsection{Baseline performance}
+
+On FUDS (\SI{25}{\celsius}) with a deliberately wrong initial SoC (50\,\% vs true
+80\,\%): the observer settles in \SI{57}{\second} and tracks with 1.04\,\% RMSE
+thereafter (terminal-voltage RMSE \SI{1.65}{\milli\volt}), while an open-loop Coulomb
+counter started from the same wrong value remains 30\,\% off for the entire run
+(Fig.~\ref{fig:smo}). The contrast is the entire argument for closed-loop estimation.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{smo_soc_25C.png}
+\caption{Fixed-gain SMO on FUDS (\SI{25}{\celsius}) from a 30\,\% wrong initialisation:
+SoC estimate vs reference vs open-loop counter; estimation error; terminal-voltage
+tracking.}
+\label{fig:smo}
+\end{figure}
+
+A dedicated capacity-robustness sweep (both estimators started from the \emph{correct}
+init, isolating the capacity effect; observer given mis-scaled $Q$) shows the anchoring
+property (Table~\ref{tab:capacity}): the SMO error is invariant to $\pm 10\,\%$ capacity
+error --- the voltage feedback, anchored to OCV, absorbs the drift --- while the open-loop
+counter fans out to 7--8\,\% exactly as theory predicts. This matters because capacity
+error from ageing and temperature is the dominant real-world failure mode of fuel gauges.
+
+\begin{table}[!t]
+\centering
+\caption{Capacity-mismatch robustness (FUDS, \SI{25}{\celsius}, correct initialisation).}
+\label{tab:capacity}
+\footnotesize
+\begin{tabular}{lcc}
+\toprule
+$Q$ error & Open-loop RMSE / final & SMO RMSE / final \\
+\midrule
+$-10\,\%$ & 4.71\,\% / $-0.5\,\%$ & 1.03\,\% / $-0.5\,\%$ \\
+$-5\,\%$  & 2.28\,\% / $-0.5\,\%$ & 1.03\,\% / $-0.5\,\%$ \\
+$+5\,\%$  & 2.07\,\% / $+3.8\,\%$ & 1.04\,\% / $-0.5\,\%$ \\
+$+10\,\%$ & 3.96\,\% / $+7.3\,\%$ & 1.04\,\% / $-0.5\,\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Fuzzy Gain Scheduling and GA Tuning}
+\label{sec:fuzzy}
+
+\subsection{The gain compromise}
+
+A fixed $L$ must serve two regimes with opposite demands. During \emph{reaching} (large
+$|s|$, e.g.\ after a bad initialisation) a large gain shortens convergence; during
+\emph{sliding} ($|s|$ inside the model-error band) a large gain amplifies noise into
+chattering. The boundary layer softens but does not resolve this: one $(L,\varepsilon)$
+pair is still a single compromise point.
+
+\subsection{Fuzzy controller}
+
+A Mamdani FIS~\cite{mamdani} replaces $L\,\mathrm{sat}(s/\varepsilon)$ with
+$L_{\max}\, u(s, \dot s)$:
+\begin{itemize}
+\item \textbf{Inputs:} the surface $s$ (normalised at \SI{50}{\milli\volt}) and its
+      low-pass-filtered trend $\dot s$ (normalised at \SI{20}{\milli\volt\per\second};
+      the raw difference quotient is too noisy, so
+      $\dot s_f \leftarrow 0.9\,\dot s_f + 0.1\,\Delta s/\Delta t$).
+\item \textbf{MFs:} five triangular MFs per variable (NB, NS, ZE, PS, PB) with centres at
+      $-1, -c, 0, c, 1$ and feet at neighbouring centres.
+\item \textbf{Rule base} (25 rules, skew-diagonal; output sign follows $s$, $\dot s$
+      modulates intensity), Table~\ref{tab:rules}.
+\end{itemize}
+
+\begin{table}[!t]
+\centering
+\caption{Fuzzy rule base: output term for each $(s, \dot s)$ combination.}
+\label{tab:rules}
+\footnotesize
+\begin{tabular}{c|ccccc}
+\toprule
+$s \backslash \dot s$ & NB & NS & ZE & PS & PB \\
+\midrule
+NB & NB & NB & NB & NS & NS \\
+NS & NB & NS & NS & NS & ZE \\
+ZE & NS & ZE & ZE & ZE & PS \\
+PS & ZE & PS & PS & PS & PB \\
+PB & PS & PS & PB & PB & PB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The logic: error large and growing $\rightarrow$ full push; large but already shrinking
+$\rightarrow$ moderate push (prevents overshoot); small $\rightarrow$ near-zero
+correction (no chattering). The fired rules are aggregated by min--max inference into an
+output membership $\mu(z)$, which is reduced to a crisp value by the centroid
+(centre-of-area) rule
+\begin{equation}
+u = \frac{\displaystyle\int_{-1}^{1} z\,\mu(z)\,dz}{\displaystyle\int_{-1}^{1} \mu(z)\,dz}
+    \in [-1, 1].
+\label{eq:centroid}
+\end{equation}
+No $\alpha$-cut thresholding is applied, so every one of the 25 rules contributes to each
+output. The result is scaled by $L_{\max} = 2\times10^{-2}\,\si{\per\second}$ --- four
+times the fixed gain, safe because the surface applies it only far from the sliding
+manifold (Fig.~\ref{fig:surface}).
+
+Against the fixed-gain SMO on the identical wrong-init test: settling
+$57 \rightarrow \SI{26}{\second}$, RMSE $1.04 \rightarrow 1.02\,\%$, mean correction
+effort $-33\,\%$, chattering unchanged.
+
+\subsection{Genetic-algorithm tuning}
+
+Six controller parameters --- the three inner-MF centres ($c_s, c_{\dot s}, c_u$) and the
+three scales ($s_{\mathrm{scale}}, \dot s_{\mathrm{scale}}, L_{\max}$) --- were tuned by
+a GA~\cite{goldberg}; the rule base stayed fixed. The GA is hand-rolled (the Global
+Optimization Toolbox is not installed): population 24, 25 generations, tournament-3
+selection, BLX-0.4 blend crossover, Gaussian mutation with a $0.95^{\mathrm{gen}}$
+decaying step, 2-member elitism, seeded with the hand-tuned genome, fixed seed. The
+operators are chosen for a continuous, real-valued genome. BLX-$0.4$ samples each child
+gene from an interval spanning the two parents' values and extending a fraction ($0.4$ of
+their spread) beyond each end, so it interpolates between good solutions \emph{and}
+explores just outside them along the continuum --- unlike uniform or single-point
+crossover, which only recombine existing coordinate values and so can never reach an MF
+centre or scale lying between two parents. This matters because the genome is pure
+geometry (membership-function centres and input/output scales), where intermediate values
+are physically meaningful and the optimum need not coincide with any sampled point. The
+decaying Gaussian mutation complements this with shrinking local refinement as the
+population converges.
+
+\textbf{Fitness} $J = 0.02\, t_{\mathrm{settle}}\,[\mathrm{s}] + 2\,\mathrm{RMSE}\,[\%] +
+4\,\mathrm{chat}\,[\%]$, evaluated on the \textbf{DST} wrong-init recovery; the winner is
+validated on \textbf{FUDS}, which the GA never sees --- the same train/validate
+discipline as the model fit. An implementation point that made the search practical: each
+candidate's control surface is evaluated once on a $41\times41$ grid (a single vectorised
+FIS call) and used as a bilinear lookup inside the simulation loop, ${\sim}50\times$
+faster than per-sample fuzzy inference with no measurable loss. The GA converged from
+$J = 3.62$ to $3.41$, with the last improvement at generation 17.
+
+\begin{table*}[!t]
+\centering
+\caption{Hand-tuned vs GA-tuned fuzzy SMO on the FUDS validation test.}
+\label{tab:ga}
+\small
+\begin{tabular}{lcc}
+\toprule
+Metric (FUDS validation) & Hand-tuned & GA-tuned \\
+\midrule
+Settling time & \SI{26.3}{\second} & \SI{25.3}{\second} \\
+Post-convergence RMSE & 1.019\,\% & \textbf{0.961\,\%} \\
+Max error & 3.40\,\% & \textbf{3.02\,\%} \\
+Chattering index & 0.254\,\% & \textbf{0.180\,\%} ($-29\,\%$) \\
+Mean correction effort & $0.712\,$mSoC/s & $\mathbf{0.241\,}$\textbf{mSoC/s} ($-66\,\%$) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[!t]
+\centering
+\caption{Genomes ($^{*}$ = at the search bound).}
+\label{tab:genome}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+Genome & $c_s$ & $c_{\dot s}$ & $c_u$ & $s_{\mathrm{scale}}$ & $\dot s_{\mathrm{scale}}$ & $L_{\max}$ \\
+\midrule
+hand-tuned & 0.50 & 0.50 & 0.50 & \SI{50}{\milli\volt} & $20\,$mV/s & \SI{0.020}{\per\second} \\
+GA-tuned & 0.522 & 0.85$^{*}$ & 0.85$^{*}$ & \SI{86}{\milli\volt} & $60\,$mV/s$^{*}$ & \SI{0.0163}{\per\second} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The GA's changes are interpretable: it widened the surface normalisation so the
+controller is gentler inside the band where the ECM's own $\pm\SI{10}{\milli\volt}$ error
+lives (it learned not to chase model noise --- this is where the effort and chattering
+savings come from), and it strongly desensitised the $\dot s$ input, which was reacting
+to load transients rather than convergence dynamics. Train and validation metrics
+improved together, indicating genuine tuning rather than overfitting
+(Fig.~\ref{fig:gafig}). Three genes ended pinned at their bounds. Two of them
+($c_{\dot s}$ and $\dot s_{\mathrm{scale}}$) both act to suppress the $\dot s$ channel ---
+widening its dead zone and shrinking its normalised magnitude --- so the optimiser was
+evidently driving toward muting the trend input altogether, consistent with $\dot s$
+carrying more load-transient noise than genuine convergence information; the third
+($c_u$) widens the output-MF spacing, sharpening the mid-range correction. Because the
+$\dot s$-related genes sit against the bound that minimises their effect, the true
+optimum likely lies beyond it, which both motivates a second pass with wider bounds and
+suggests the $\dot s$ input could be dropped entirely (the ablation proposed in
+Section~\ref{sec:conclusions}).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.49\textwidth]{fuzzy_surface_25C.png}\hfill
+\includegraphics[width=0.49\textwidth]{ga_fuzzy_surface_25C.png}
+\caption{Fuzzy control surfaces $u(s, \dot s)$: hand-tuned (left) and GA-tuned (right).}
+\label{fig:surface}
+\end{figure*}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{ga_fuzzy_25C.png}
+\caption{GA convergence and FUDS validation of the GA-tuned fuzzy SMO.}
+\label{fig:gafig}
+\end{figure}
+
+\section{Stress Testing}
+\label{sec:stress}
+
+All scenarios start from the wrong 50\,\% init; the comparator open-loop counter receives
+the same corrupted signals, so every row shows what the voltage feedback buys. Reference
+SoC uses clean current and the per-run effective capacity; noise realisations use a fixed
+seed. The effective capacity shifts strongly with temperature --- derived from each run's
+own 80\,\%$\rightarrow$cutoff throughput: \SI{25}{\celsius} \SI{2.009}{\ampere\hour},
+\textbf{\SI{0}{\celsius} \SI{1.741}{\ampere\hour} ($-13\,\%$)}, \SI{45}{\celsius}
+\SI{2.099}{\ampere\hour} ($+4\,\%$) --- so at \SI{0}{\celsius} the \SI{25}{\celsius}
+model is simultaneously wrong in capacity, OCV, and resistance.
+
+\begin{table*}[!t]
+\centering
+\caption{Stress suite for the GA-tuned fuzzy SMO.}
+\label{tab:stress}
+\small
+\begin{tabular}{lcc}
+\toprule
+Scenario (FUDS, wrong init) & GA-fuzzy SMO settle / RMSE / final & Open-loop \\
+\midrule
+Ideal \SI{25}{\celsius} (reference row) & \SI{25}{\second} / 0.96\,\% / 3.0\,\% & never settles \\
+A: V-noise \SI{1}{\milli\volt} + I-noise \SI{20}{\milli\ampere} & \SI{25}{\second} / 0.97\,\% / 3.0\,\% & never \\
+A: V-noise \SI{5}{\milli\volt} + I-noise \SI{20}{\milli\ampere} & \SI{26}{\second} / 0.98\,\% / 3.1\,\% & never \\
+A: V-noise \SI{10}{\milli\volt} + I-noise \SI{20}{\milli\ampere} & \SI{26}{\second} / 1.02\,\% / 3.2\,\% & never \\
+B: I-bias $+\SI{50}{\milli\ampere}$ & \SI{25}{\second} / 1.37\,\% / 3.4\,\% & never (${\sim}9\,\%$/h drift) \\
+B: I-bias $-\SI{50}{\milli\ampere}$ & \SI{26}{\second} / 1.50\,\% / 2.7\,\% & never \\
+C: wrong $Q$ $-10\,\%$ & \SI{25}{\second} / 0.96\,\% / 3.0\,\% & never \\
+C: wrong $Q$ $+10\,\%$ & \SI{25}{\second} / 0.96\,\% / 3.0\,\% & never \\
+D: \SI{0}{\celsius} data, \SI{25}{\celsius} model & \SI{31}{\second} / \textbf{5.00\,\%} / 4.7\,\% & never \\
+D: \SI{45}{\celsius} data, \SI{25}{\celsius} model & \SI{25}{\second} / 1.52\,\% / 1.5\,\% & never \\
+E: combined ($+10\,\% Q$, \SI{5}{\milli\volt} noise, $+\SI{50}{\milli\ampere}$ bias) & \SI{25}{\second} / 1.38\,\% / 3.4\,\% & never \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Four observations:
+\begin{enumerate}
+\item \textbf{Noise immunity.} Voltage noise at the level of the model's own error
+      (\SI{10}{\milli\volt}) costs only 0.06\,\% RMSE --- the boundary layer and the GA's
+      widened $s_{\mathrm{scale}}$ absorb it by design.
+\item \textbf{Bias rejection.} A $\pm\SI{50}{\milli\ampere}$ current-sensor offset ---
+      which alone drifts a pure counter by roughly 9\,\% SoC per hour --- costs the SMO
+      only ${\sim}0.4$--$0.5\,\%$: the integrated bias is continuously cancelled by the
+      OCV anchor.
+\item \textbf{Errors do not compound.} The combined worst case barely exceeds its worst
+      single ingredient, because the feedback re-anchors each error source independently.
+\item \textbf{Temperature is the one genuine weakness.} At \SI{0}{\celsius} the estimate
+      stays bounded and keeps tracking (5\,\% RMSE), but visibly degrades: the cold
+      cell's much higher resistance makes the model's voltage prediction wrong in a way
+      the \SI{25}{\celsius}-tuned gains keep chasing (Fig.~\ref{fig:stress}). The remedy
+      is per-temperature parameter sets, not a different observer.
+\end{enumerate}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{smo_stress_25C.png}
+\caption{The two hardest stress cases: \SI{0}{\celsius} data with the \SI{25}{\celsius}
+model (top) and the combined worst case (bottom).}
+\label{fig:stress}
+\end{figure}
+
+\section{Discussion}
+\label{sec:discussion}
+
+Three broader lessons emerge from the pipeline as a whole.
+
+\paragraph{The model is the floor} Each observer variant in this work --- fixed-gain,
+fuzzy, and GA-tuned fuzzy --- bottoms out at roughly the same ${\sim}1\,\%$ accuracy floor
+at \SI{25}{\celsius}, set by the ECM and OCV-table quality, and all degrade most at
+\SI{0}{\celsius} where the model is wrong. Controller sophistication (fuzzy scheduling, GA tuning) bought speed and
+efficiency, not accuracy beyond the model. The single largest accuracy lever identified
+in this project is therefore not the observer at all but per-temperature model
+identification.
+
+\paragraph{Validation discipline pays} The two train/validate splits (ECM: fit DST
+$\rightarrow$ validate FUDS; GA: fitness on DST $\rightarrow$ validate on FUDS) are what
+license the claims in this report. In both cases training and validation metrics moved
+together; without the splits, neither the model's \SI{9.6}{\milli\volt} nor the GA's
+gains would be distinguishable from overfitting.
+
+\paragraph{An honest baseline, and honest limits} The comparator throughout is open-loop
+Coulomb counting fed the same corrupted signals --- a deliberately demanding contrast,
+because it isolates exactly what the voltage feedback adds. Against it the SMO's value is
+unambiguous: it recovers from a wrong initial SoC, rejects current-sensor bias, and is
+invariant to capacity error, none of which open-loop counting can do. What the comparison
+does \emph{not} establish is statistical optimality; the estimator's strengths here are
+robustness, bounded correction, and simplicity, and the ${\sim}1\,\%$ floor it reaches is
+set by the model, not the observer.
+
+\paragraph{Threats to validity} The SoC reference is Coulomb counting with clean current
+(no independent ground truth exists in the dataset); results are for a single cell sample
+at three temperatures, without ageing; the OCV table comes from a sibling cell (SP20-1)
+rather than the profiled cell (SP20-2); and the deep-discharge region ($\soc < 5\,\%$) is
+excluded throughout, consistent with the model's validity but a real limitation for
+full-depth applications.
+
+\section{Conclusions}
+\label{sec:conclusions}
+
+\begin{enumerate}
+\item A second-order Thevenin ECM identified from DST data generalises to an unseen FUDS
+      profile at the ${\sim}\SI{10}{\milli\volt}$ level, provided the optimisation uses
+      time-constant parameterisation, enforced RC-scale separation, and excludes the
+      physically unmodelable deep-discharge knee.
+\item A sliding-mode observer on this model turns open-loop Coulomb counting into a
+      closed-loop estimator that recovers a 30\,\% initialisation error in under a minute
+      and is invariant to $\pm10\,\%$ capacity error --- the dominant real-world failure
+      mode of fuel-gauge systems.
+\item Fuzzy gain scheduling, tuned by a GA under a train/validate discipline, removes the
+      reaching/sliding gain compromise: equal accuracy, half the settling time, one-third
+      the correction effort, with interpretable tuned parameters.
+\item The estimator is robust to sensor noise and current bias as well, leaving a single
+      material weakness --- temperature mismatch --- which the analysis attributes to the
+      model, not the observer. The largest identified accuracy lever is therefore
+      per-temperature model identification, not estimator sophistication.
+\end{enumerate}
+
+\subsection*{Future work}
+
+Each direction below addresses a specific shortcoming identified in this work, ordered by
+expected impact.
+\begin{enumerate}
+\item \textbf{Per-temperature model identification and gain scheduling.} The
+      \SI{0}{\celsius} scenario is the only one where the estimator degrades materially
+      (5\,\% RMSE), and Section~\ref{sec:discussion} traced this to the model, not the
+      observer. The identification pipeline is already parameterised by temperature, and
+      the 0/\SI{45}{\celsius} characterisation data (incremental OCV, capacity) is
+      already downloaded; the work is to fit parameter sets at 0 and \SI{45}{\celsius}
+      and interpolate $\{R_0, R_1, \tau_1, R_2, \tau_2, Q, \mathrm{OCV}(\cdot)\}$ over
+      cell temperature at runtime. The measured effective capacities
+      (1.741\,/\,2.009\,/\,\SI{2.099}{\ampere\hour} at 0/25/\SI{45}{\celsius}) already
+      quantify how steep the $Q(T)$ dependence is. This single change is expected to
+      collapse the \SI{0}{\celsius} row toward the ${\sim}1\,\%$ floor seen at
+      \SI{25}{\celsius}.
+\item \textbf{Online capacity adaptation.} The stress tests show the SMO holds SoC
+      accuracy under a $\pm10\,\%$ capacity error, but it does not itself \emph{estimate}
+      the capacity --- so a fuel gauge built on it would still mis-report remaining range
+      as the cell ages. A slow outer loop could close this: use the SMO's OCV anchoring to
+      estimate $Q$ online (e.g., from the accumulated ampere-hours between two
+      well-separated rested-OCV fixes) and feed the corrected $Q$ back into the
+      Coulomb-counting term. The stress suite built here gives the validation harness for
+      free.
+\item \textbf{Accuracy-only GA retune and controller ablations.} Two loose ends from
+      Section~\ref{sec:fuzzy}: (i) the GA optimised a composite cost (settling + RMSE +
+      chattering + effort), so a little more steady-state accuracy may be recoverable with
+      an RMSE-only fitness --- re-running the GA costs minutes; (ii)
+      three genes ended pinned at their search bounds, all in the direction of
+      \emph{less} $\dot s$ influence, so the bounds should be widened and a full
+      $\dot s$-ablation (a one-input fuzzy controller on $s$ alone) included as a
+      candidate. If the ablation matches the two-input controller, the simpler design
+      wins by default.
+\item \textbf{Adaptive boundary layer from innovation statistics.} The \SI{0}{\celsius}
+      degradation comes from the fuzzy SMO chasing persistent model error at full
+      bandwidth because its $s_{\mathrm{scale}}$ was tuned to the \SI{25}{\celsius} error
+      level. A cheap, model-agnostic remedy worth testing: scale $s_{\mathrm{scale}}$
+      (and/or $L_{\max}$) online from a running estimate of the innovation magnitude ---
+      when the voltage error is persistently large relative to its short-term variance,
+      treat it as model bias and widen the band (correct less aggressively) rather than
+      chase it.
+\item \textbf{Extending the valid window into the knee.} The $\soc < 5\,\%$ region is
+      excluded throughout, which is principled for the constant-parameter ECM but a real
+      limitation for full-depth applications. Candidate fixes: an SoC-dependent ohmic
+      resistance $R_0(\soc)$ fitted over the knee, or a local low-SoC model blended in
+      below ${\sim}10\,\%$. The banded-error table (Table~\ref{tab:bands}) provides the
+      acceptance test: the fix should bring the 0--5\,\% band toward the
+      ${\sim}\SI{10}{\milli\volt}$ level without disturbing the rest.
+\item \textbf{Broader validation.} All conclusions rest on one cell sample, one
+      validation profile per claim, and no ageing. The downloaded archive already
+      contains the unused US06 and BJDST profiles (additional unseen-profile
+      validations), the 50\,\%-start DST/FUDS runs (different SoC windows), and the
+      SP20-3 sibling cell (cell-to-cell variation, and a check on the SP20-1-proxy OCV
+      caveat from Section~\ref{sec:discussion}). Hysteresis, averaged away in the OCV table,
+      could be modelled explicitly with a one-state hysteresis model and its benefit
+      measured against the same suite.
+\item \textbf{Real-time port.} The estimator is well-positioned for embedded deployment:
+      the GA-tuned controller already runs as a $41\times41$ bilinear lookup (no fuzzy
+      inference at runtime), the observer is three states with no matrix algebra, and all
+      gains are fixed. A Simulink port with code generation, fixed-point analysis of the
+      OCV/surface tables, and a hardware-in-the-loop run against the CALCE profiles would
+      complete the path from dataset to BMS firmware.
+\end{enumerate}
+
+% ------------------------------------------------------------------
+% References formatted IEEE-style; adjust if the course requires another style.
+\begin{thebibliography}{9}
+\bibitem{zheng2016} F.~Zheng, Y.~Xing, J.~Jiang, B.~Sun, J.~Kim, and M.~Pecht,
+  ``Influence of different open circuit voltage tests on state of charge online
+  estimation for lithium-ion batteries,'' \emph{Applied Energy}, vol.~183,
+  pp.~513--525, 2016. (Publication accompanying the CALCE INR 18650-20R dataset.)
+\bibitem{calce} CALCE Battery Research Group, ``Battery data,'' Center for Advanced
+  Life Cycle Engineering, University of Maryland. [Online]. Available:
+  \url{https://calce.umd.edu/battery-data} (accessed June 2026).
+\bibitem{kim2006} I.-S.~Kim, ``The novel state of charge estimation method for lithium
+  battery using sliding mode observer,'' \emph{Journal of Power Sources}, vol.~163,
+  no.~1, pp.~584--590, 2006.
+\bibitem{he2011} H.~He, R.~Xiong, and J.~Fan, ``Evaluation of lithium-ion battery
+  equivalent circuit models for state of charge estimation by an experimental
+  approach,'' \emph{Energies}, vol.~4, no.~4, pp.~582--598, 2011.
+\bibitem{slotine} J.-J.~E.~Slotine and W.~Li, \emph{Applied Nonlinear Control}.
+  Englewood Cliffs, NJ: Prentice-Hall, 1991, ch.~7 (Sliding Control), pp.~276--310;
+  the reaching condition $s\dot s < 0$ and boundary-layer design are in Secs.~7.1--7.2.
+\bibitem{mamdani} E.~H.~Mamdani and S.~Assilian, ``An experiment in linguistic synthesis
+  with a fuzzy logic controller,'' \emph{International Journal of Man-Machine Studies},
+  vol.~7, no.~1, pp.~1--13, 1975.
+\bibitem{goldberg} D.~E.~Goldberg, \emph{Genetic Algorithms in Search, Optimization and
+  Machine Learning}. Reading, MA: Addison-Wesley, 1989, ch.~1--3, pp.~1--145
+  (representation, selection, crossover, and mutation).
+\end{thebibliography}
+
+\appendices
+\section{Reproducibility}
+\label{app:repro}
+
+All scripts run standalone in MATLAB R2025b from the repository root:
+\texttt{src/model/extract\_thevenin\_params.m}, then
+\texttt{src/observers/\{smo\_soc\_observer, smo\_capacity\_test, smo\_fuzzy\_observer,
+ga\_tune\_fuzzy\_smo (rng~1), smo\_stress\_test (rng~2)\}.m}.
+Identified parameters: \texttt{results/params/thevenin\_params\_25C.\{mat,json\}}; OCV
+table: \texttt{results/params/ocv\_soc\_25C.mat}; fuzzy systems:
+\texttt{results/params/\{fuzzy\_smo\_25C, ga\_fuzzy\_smo\_25C\}.fis}. Full methodology
+log: \texttt{PROJECT\_NOTES.md}.
+
+\end{document}
